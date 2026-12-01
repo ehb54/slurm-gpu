@@ -1,89 +1,101 @@
 # slurm-gpu
 
-GPU jobs through Slurm on demeler9 (3 x Tesla V100S). The GPUs are a Slurm *generic resource* (GRES) on their own Slurm node,
-`gpunode`, on the same machine as node0. LIMS and other CPU jobs use partition `batch` (node0); GPU jobs use partition `gpu`
-(higher priority) or `gpulow` (lower priority), with `--gres=gpu:N`, N = 1 to 3. They do not wait for each other.
+How to use the GPUs on demeler9. GPU programs run as Slurm jobs, which give each job its own GPUs.
 
-Set up again and tested 2026-11-30.
-The 2021 text described a one-node setup (node `localhost`, slurmdbd, cgroups). Those settings were
-gone by October 2022, before the cluster became two nodes (node0 = this host, node1 = a compute host).
-Do **not** copy the old conf files over /etc/slurm; only the lines below are needed.
+## how it is set up
+ - 3 GPUs (Tesla V100S). A job gets 1, 2 or 3 whole GPUs, and waits in a queue until they are free.
+ - GPU jobs use partition `gpu` or `gpulow`, from this host. Other jobs use `batch`, the default partition; GPU jobs and other jobs do not wait for each other.
 
-Slurm does not see GPU work started outside it: it still gives out that card, and the job can land on a busy card and run
-out of GPU memory. Please run GPU work through Slurm, including programs that start GPU processes themselves; check `nvidia-smi` first.
+| partition | use it for | 
+| --- | --- |
+| `gpu` | interactive sessions, tests, and normal jobs that will finish. Goes first. |
+| `gpulow` | long or unattended work that can wait. Goes after the `gpu` jobs that are waiting. |
 
-## verify
- - regular job, one cpu core
+Both use the same three GPUs and anyone can use either.
+
+## run a job
+Create gpu-test.slurm:
 ```
-srun -n1 hostname
+#!/bin/bash
+#SBATCH --job-name=gpu-test
+#SBATCH --partition=gpu
+#SBATCH --gres=gpu:1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=10
+#SBATCH --time=01:00:00
+#SBATCH --output=stdout.%j
+#SBATCH --error=stderr.%j
+
+echo GPU = $CUDA_VISIBLE_DEVICES
+nvidia-smi
 ```
- - gpu job, one gpu one cpu core (`-p gpu` is required; `-p gpulow` gives lower priority). Slurm binds the job to its gpu by setting CUDA_VISIBLE_DEVICES
-   (nvidia-smi still lists all gpus, no cgroup device limits are used)
+and submit it:
 ```
-srun -p gpu --gres=gpu:1 -n1 bash -c 'echo gpu=$CUDA_VISIBLE_DEVICES; nvidia-smi -L'
+sbatch gpu-test.slurm
 ```
- - node should show the gres
+ - `--gres=gpu:N` is how many GPUs you want, 1 to 3. Always ask for the GPUs you use.
+ - `--time` is the longest the job may run. Always set it: there is no default, and a job without one can hold a GPU for days.
+ - to use low priority, write `--partition=gpulow`.
+
+Interactive session, 1 GPU, 4 cores, 10 minutes (you get a `slurm $` prompt; type `exit` when done, it frees the GPU):
 ```
+env PS1="slurm $ " srun -p gpu --pty --gres=gpu:1 -n 4 -t 00:10:00 bash
+```
+
+Look at the queue, stop a job, check the GPUs:
+```
+squeue -p gpu,gpulow
+scancel <job id>
 sinfo -N -o "%N %T %G"
 ```
- - without `-p gpu` or `-p gpulow`, a gpu request goes to `batch` and is refused: node0 has no gpus
- - `--gres` can go on the command line or in `#SBATCH` lines. There must be no `SBATCH_GRES` in the environment: it overrides the
-   `#SBATCH` line. `/etc/profile.d/slurm.sh` used to export `SBATCH_GRES=gpu:0`, which silently removed the gpu from such jobs;
-   it was removed on 2026-11-30. Shells and services started before that still have it (`echo $SBATCH_GRES`): log in again or restart them.
- - a job without `--gres` has CUDA_VISIBLE_DEVICES unset, so CUDA would see all three cards: always request the gpus you use
- - `--mem` up to 439G is accepted (RealMemory=450000 is in MB; 450G is refused)
 
-Tested on 2026-11-30 with trivial jobs, after the split: `batch` srun with 8 and 128 tasks and sbatch with 8; in `gpu` 1 and 2 gpus, 3 gpus
-(typed, with `--gres` and with `--gpus`); `gpulow` with 10 cores and 24G; a gpu request without `-p` and a 4-gpu request refused; an srun step
-inside a gpu batch job; and with three gpu jobs running and a fourth waiting, an 8-task `batch` job started at once.
-Each gpu job got the expected CUDA_VISIBLE_DEVICES. The layout was also migrated and tested in a container with the same Slurm
-version (LIMS jobs up to 128 tasks, gpu jobs while LIMS jobs wait, missing `/dev/nvidia*`).
+## sharing the GPUs
+ - Please run every GPU program through Slurm, including programs that start GPU processes themselves (CryoSPARC: see [below](#cryosparc)).
+   Slurm does not see work started outside it, and gives out that GPU anyway: jobs then collide on it and run out of GPU memory.
+ - A running job is never stopped to make room. A `gpu` job can wait for a `gpulow` job to end.
+ - When a GPU is freed, waiting `gpu` jobs go first, then `gpulow`, each in order of submission. If `gpu` jobs keep coming, `gpulow` jobs wait.
+ - For long work, use short jobs in `gpulow` that save their state, stop by themselves before their limit and submit the next one:
+   others get a turn in between. `--dependency=singleton` (one job at a time with the same name) and `--signal=B:USR1@300` (a warning 5 minutes
+   before the limit) help. Stop the chain when you are done, it keeps submitting itself.
 
-Also on 2026-11-30, with real GPU work (neural network training in `gpulow`, one GPU per job): each job got the expected card;
-a job submitted to `gpu` while all three cards were busy started as soon as one was released, before the `gpulow` job waiting for
-the same card; a job that ended by itself and submitted the next one continued in that one. Not tested: what happens to running
-jobs when the machine reboots.
+## if something goes wrong
+ - the job is refused: it needs `-p gpu` or `-p gpulow`, and at most 3 GPUs. `--mem` can be up to 439G.
+ - the job runs but has no GPU: `echo $SBATCH_GRES` must print nothing. If it prints something, log out and in again. It overrides the `#SBATCH --gres` line.
+ - the job waits, reason `(Resources)` or `(Priority)`: it is waiting for a GPU or for the jobs ahead of it.
+ - the program sees other GPUs: `nvidia-smi` lists all three, also inside a job. Yours are in `CUDA_VISIBLE_DEVICES`, and the program
+   should use the devices numbered from 0.
 
-## submit with slurm
- - gpu job, 1 gpu, 10 cores
-   - create gpu-test.slurm containing
-```
-#!/bin/bash                                                                                                                                                                                                           
-#SBATCH --job-name=gpu-test                                                                                                                                                                                            
-#SBATCH --output=stdout.%j                                                                                                                                                                                            
-#SBATCH --error=stderr.%j                                                                                                                                                                                             
-#SBATCH --ntasks=1                                                                                                                                                                                                    
-#SBATCH --cpus-per-task=10                                                                                                                                                                                            
-#SBATCH --time=01:00:00                                                                                                                                                                                               
-                                                                                                                                                                                                                      
-echo Start = `date`                                                                                                                                                                                                   
-echo JOB ID = $SLURM_JOB_ID                                                                                                                                                                                           
-nvidia-smi                                                                                                                                                                                                            
-echo Finish = `date`
-```
-  - submit
-```
-sbatch -p gpu --gres=gpu:1 gpu-test.slurm
-```
+## cryosparc
+CryoSPARC starts its GPU processes itself, so its administrator must connect it to Slurm once ([steps](#connect-cryosparc)). After that, choose the lane
+`slurm-gpu` (or `slurm-gpulow` for low priority) when you queue a job. Your job is in `squeue` under the CryoSPARC user, with its project and job number as name.
+Jobs in other lanes do not go through Slurm.
 
-## sharing the gpus
- - `gpu` jobs start before `gpulow` jobs, otherwise in order of submission. A running job is never stopped to make room, so a
-   waiting job starts when a running one ends.
- - set a time limit (`-t`, `#SBATCH --time`). There is no default and no maximum: a job without one can hold a card for days.
- - for long work, use short jobs that stop by themselves and continue from saved files. The job checks its time, ends cleanly
-   before its limit and submits the next one with `sbatch`; a job that just ran goes behind everyone waiting, so others get a turn.
-   Use `gpulow` for this. `--dependency=singleton` (one job at a time with the same name) and `--signal=B:USR1@300` (a warning
-   5 minutes before the limit) help.
- - a chain like this keeps submitting itself: stop it (or its script) when done, and before changes to the Slurm configuration.
+## software
+| Module Name | Prerequisites | Description | 
+|  ---  | --- | --- |
+| gromacs/2020.5 | - | thread-MPI support; command : gmx|
+| gromacs/2020.5-double | mpi/mpich-x86_64 | double precision; not supports GPU; command : gmx_mpi_d | 
+| gromacs/2020.5-mpi | mpi/mpich-x86_64 | MPI support; command : gmx_mpi |
+| gromacs/2020.5-plumed | mpi/mpich-x86_64; plumed/2.7.0 | Coupled with PLUMED for enhanced-sampling; command : gmx_mpi |
+| lammps/double | mpi/mpich-x86_64 | version 2020; double precision; command : lmp|
+| lammps/single | mpi/mpich-x86_64 | version 2020; single precision; command : lmp|
+| namd/2.14 | mpi/mpich-x86_64 | command : namd2|
+| namd/3.0 | mpi/mpich-x86_64 | command : namd3|
 
-## interactive job
- - interactive session (i.e. a regular linux command line), 1 gpu, 4 cpu cores for 0 hours and 10 minutes:
-```
-$ env PS1="slurm $ " srun -p gpu --pty --gres=gpu:1 -n 4 -t 00:10:00 bash
-```
- You will get a ```slurm $``` prompt which will let you know you are running under slurm.
- - be sure to exit when you are done to free the resources.
-## how it is set up
+Some libraries are missing (checked with ldd only, nothing was run), so these may not start:
+ - gromacs/2020.5: libcufft.so.10
+ - gromacs/2020.5-mpi: libcufft.so.10, libmpi.so.12
+ - gromacs/2020.5-plumed: libcufft.so.10, libmpi.so.12, libmpicxx.so.12
+ - gromacs/2020.5-double: libmpi.so.12
+ - lammps/double, lammps/single: libmpi.so.12, libmpicxx.so.12
+
+namd/2.14 and namd/3.0 have all their libraries.
+
+# For administrators
+Everything below is about the setup, the configuration files and how it was tested. Users do not need it.
+
+## configuration
+Do **not** copy the old conf files of this repository over /etc/slurm (see [history](#history)); only the lines below are needed.
 
 ### slurm.conf, /etc/slurm/slurm.conf on the controller (node0)
 `gpunode` is a second Slurm node on the same machine; it is a name for Slurm only. It has the address of node0, its own port
@@ -97,11 +109,16 @@ PartitionName=batch Nodes=node[0-1] Default=YES MaxTime=INFINITE State=UP
 PartitionName=gpu Nodes=gpunode Default=NO MaxTime=INFINITE State=UP PriorityTier=2 AllocNodes=<submit host>
 PartitionName=gpulow Nodes=gpunode Default=NO MaxTime=INFINITE State=UP PriorityTier=1 AllocNodes=<submit host>
 ```
- - RealMemory (MB) is below the physical memory so `--mem` works (the default of 1 MB refuses any `--mem`). Memory is not tracked.
+ - GPUs are a Slurm *generic resource* (GRES). Slurm binds a job to its GPUs by setting CUDA_VISIBLE_DEVICES; no cgroup device limits are used.
+   A job without `--gres` has it unset, so CUDA would see all three cards. A GPU request without `-p gpu` or `-p gpulow` goes to `batch` and is
+   refused: node0 has no GPUs.
+ - `RealMemory` (MB) is below the physical memory so `--mem` works (the default of 1 MB refuses any `--mem`; 450G is refused, since 450000 is in MB).
  - `AllocNodes` limits the GPU partitions to jobs submitted from this host (the name the controller records for it); other
    hosts of the cluster get "Access/permission denied". Adding a submission host means adding its name. `scontrol reconfigure` applies it.
  - list the batch nodes explicitly: `Nodes=ALL` would include gpunode.
  - `DebugFlags=NO_CONF_HASH` hides differences between the nodes' slurm.conf files.
+ - `sched/backfill` with `priority/basic`, no preemption. `PriorityTier` is what puts `gpu` before `gpulow`. Backfill can start a short job with a
+   time limit earlier, on a GPU that the jobs ahead of it cannot use yet, if that does not delay them (not tested here).
 
 ### gres.conf, /etc/slurm/gres.conf and /etc/slurm-gpu/gres.conf
 ```
@@ -113,39 +130,98 @@ NodeName=gpunode Name=gpu Type=tesla File=/dev/nvidia[0-2]
  - systemd unit slurmd-gpu.service: runs `slurmd -N gpunode` with `SLURM_CONF=/etc/slurm-gpu/slurm.conf`, after creating any
    missing `/dev/nvidia0..2` (mknod, major 195). Without the device files gpunode's slurmd exits; node0's keeps running (tested in a container).
    Change both slurm.conf files, or neither.
+ - `/etc/profile.d/slurm.sh` must not export `SBATCH_GRES=gpu:0`, which silently removed the GPU from `#SBATCH --gres` jobs. It was removed;
+   shells and services started before that still have it, and must be restarted.
 
 ### apply a change
-Only when no jobs are running. Back up the files first (`/etc/slurm/backup/`), then
+Only when no jobs are running. Stop any chain that resubmits itself first (see [sharing the GPUs](#sharing-the-gpus)).
+Back up the files (`/etc/slurm/backup/`), then
 `sudo systemctl restart slurmctld slurmd slurmd-gpu` and check `sinfo -N -o "%N %P %T %G"`.
-Config errors stop the daemons, so check that the three are active. To undo, restore the files and restart again.
+Config errors stop the daemons, so check that the three are active. To undo, restore the files and restart again. Then check that jobs work:
+```
+srun -n1 hostname
+srun -p gpu --gres=gpu:1 -n1 bash -c 'echo gpu=$CUDA_VISIBLE_DEVICES; nvidia-smi -L'
+sinfo -N -o "%N %T %G"
+```
 
 ### not used now
  - cgroup.conf / allowed_devices.conf (device limits, core and memory confinement) and slurmdbd accounting
    (`AccountingStorageEnforce=associations` would refuse every user without an sacctmgr account, including the LIMS).
    The old files remain in this repo for reference.
+ - not usable now, removed from the software table: openmm/7.5.0, python/anaconda3 (there is python/miniforge3), amber/20 (module present, but
+   /opt/amber/amber20 is gone)
 
-## possible improvements
+### possible improvements
  - bind GPUs to the CPU cores near them (gpu0: cores 32-47, gpu1: 112-127, gpu2: 64-79 by `nvidia-smi topo -m`), see [here](https://github.com/dholt/slurm-gpu)
  - limit GPU jobs to their devices with cgroups (ConstrainDevices), needs the batch jobs' limits reviewed first
 
-# Software List
-| Module Name | Prerequisites | Description | 
-|  ---  | --- | --- |
-| gromacs/2020.5 | - | thread-MPI support; command : gmx|
-| gromacs/2020.5-double | mpi/mpich-x86_64 | double precision; not supports GPU; command : gmx_mpi_d | 
-| gromacs/2020.5-mpi | mpi/mpich-x86_64 | MPI support; command : gmx_mpi |
-| gromacs/2020.5-plumed | mpi/mpich-x86_64; plumed/2.7.0 | Coupled with PLUMED for enhanced-sampling; command : gmx_mpi |
-| lammps/double | mpi/mpich-x86_64 | version 2020; double precision; command : lmp|
-| lammps/single | mpi/mpich-x86_64 | version 2020; single precision; command : lmp|
-| namd/2.14 | mpi/mpich-x86_64 | command : namd2|
-| namd/3.0 | mpi/mpich-x86_64 | command : namd3|
+## connect cryosparc
+Connected as a *cluster lane*, CryoSPARC submits each job with `sbatch` and Slurm gives the job its cards. Do this as the user that owns the CryoSPARC
+installation, on this host. Written from the CryoSPARC [cluster](https://guide.cryosparc.com/setup-configuration-and-management/how-to-download-install-and-configure/downloading-and-installing-cryosparc)
+and [script](https://guide.cryosparc.com/setup-configuration-and-management/how-to-download-install-and-configure/cryosparc-cluster-integration-script-examples)
+documentation, for v4.1 or later (v5 has other commands for removing a worker). **Not tested here**: the `#SBATCH` lines were accepted by
+`sbatch --test-only`, but no CryoSPARC job has been run through Slurm.
 
-Checked 2026-11-30 with ldd only, nothing was run:
- - not usable now, removed from the table: openmm/7.5.0, python/anaconda3 (there is python/miniforge3), amber/20 (module present, but /opt/amber/amber20 is gone)
- - unresolved libraries
-   - gromacs/2020.5: libcufft.so.10
-   - gromacs/2020.5-mpi: libcufft.so.10, libmpi.so.12
-   - gromacs/2020.5-plumed: libcufft.so.10, libmpi.so.12, libmpicxx.so.12
-   - gromacs/2020.5-double: libmpi.so.12
-   - lammps/double, lammps/single: libmpi.so.12, libmpicxx.so.12
- - all libraries resolve: namd/2.14, namd/3.0
+ 1. Restart CryoSPARC from a new login, once, when none of its jobs are running: a CryoSPARC that was started earlier may still have
+    `SBATCH_GRES=gpu:0` in its environment, which silently removes the GPU from its jobs.
+ 2. Make a new directory with two files (`cryosparcm cluster example slurm` writes templates to compare with). cluster_info.json, with
+    the real path of the worker; if the worker uses an SSD cache, add `cache_path` (and `cache_quota_mb`, `cache_reserve_mb`):
+```
+{
+    "name": "slurm-gpu",
+    "worker_bin_path": "/path/to/cryosparc_worker/bin/cryosparcw",
+    "send_cmd_tpl": "{{ command }}",
+    "qsub_cmd_tpl": "/usr/bin/sbatch {{ script_path_abs }}",
+    "qstat_cmd_tpl": "/usr/bin/squeue -j {{ cluster_job_id }}",
+    "qdel_cmd_tpl": "/usr/bin/scancel {{ cluster_job_id }}",
+    "qinfo_cmd_tpl": "/usr/bin/sinfo -p gpu,gpulow"
+}
+```
+and cluster_script.sh:
+```
+#!/usr/bin/env bash
+#SBATCH --job-name=cryosparc_{{ project_uid }}_{{ job_uid }}
+#SBATCH --partition=gpu
+#SBATCH --gres=gpu:{{ num_gpu }}
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task={{ num_cpu }}
+#SBATCH --time={{ time_limit | default("1-00:00:00") }}
+#SBATCH --output={{ job_dir_abs }}/slurm-%j.out
+#SBATCH --error={{ job_dir_abs }}/slurm-%j.err
+
+{{ run_cmd }}
+```
+ 3. In that directory, run `cryosparcm cluster connect`. The lane `slurm-gpu` appears in the queue dialog. Connecting again with the same
+    name updates the lane.
+ 4. For a low-priority lane, copy the directory, set the name to `slurm-gpulow` and the partition to `gpulow`, and connect that one too.
+ 5. Test with a small job: while it runs, `squeue -o "%i %P %j %b %T %R"` should show it with `gpu:1` (or the number of cards it asked for).
+ 6. When the lane works and nothing runs on the old one, remove the old worker, or its jobs will still run outside Slurm. Keep
+    the output of the first command, it is needed to connect the worker again:
+```
+cryosparcm cli "get_scheduler_targets()"
+cryosparcm cli "remove_scheduler_target_node('<hostname>')"
+```
+
+ - CryoSPARC uses devices 0 to N-1 of the cards Slurm gives it. The script must not set CUDA_VISIBLE_DEVICES or look for free cards itself.
+ - A job runs at most 1 day by default. The queue dialog can set the variable `time_limit` (for example `3-00:00:00`) for one job. A job
+   that reaches its limit is stopped by Slurm, and CryoSPARC's documentation does not say whether it can continue, so set the limit well above
+   the expected time.
+ - Jobs with more than 3 GPUs are refused. Memory is not tracked, so the script has no `--mem`.
+
+## tests
+ - Trivial jobs, after `gpunode` was split off: `batch` srun with 8 and 128 tasks and sbatch with 8; in `gpu` 1 and 2 gpus, 3 gpus
+   (typed, with `--gres` and with `--gpus`); `gpulow` with 10 cores and 24G; a gpu request without `-p` and a 4-gpu request refused; an srun step
+   inside a gpu batch job; and with three gpu jobs running and a fourth waiting, an 8-task `batch` job started at once.
+   Each gpu job got the expected CUDA_VISIBLE_DEVICES.
+ - The layout was migrated and tested in a container with the same Slurm version (LIMS jobs up to 128 tasks, gpu jobs while LIMS jobs
+   wait, missing `/dev/nvidia*`).
+ - Real GPU work (neural network training in `gpulow`, one GPU per job): each job got the expected card; a job submitted to `gpu` while all
+   three cards were busy started as soon as one was released, before the `gpulow` job waiting for the same card; a job that ended by
+   itself and submitted the next one continued in that one.
+ - Not tested: what happens to running jobs when the machine reboots, and a CryoSPARC job through Slurm.
+
+## history
+ - 2021: one-node setup (node `localhost`, slurmdbd, cgroups). Its settings were gone by October 2022, before the cluster became two nodes
+   (node0 = this host, node1 = a compute host). The old conf files in this repository are from that time.
+ - 2026-11-30: GPU jobs set up again and tested: GRES, the two partitions, `gpunode` on its own slurmd, `SBATCH_GRES` removed from
+   `/etc/profile.d/slurm.sh`.
