@@ -144,6 +144,11 @@ srun -p gpu --gres=gpu:1 -n1 bash -c 'echo gpu=$CUDA_VISIBLE_DEVICES; nvidia-smi
 sinfo -N -o "%N %T %G"
 ```
 
+### after a reboot
+Slurm can show the jobs that were running as still running, and hold their cards and cores. `sudo systemctl restart slurmd slurmd-gpu`, half a minute
+or more after the boot, makes it notice. Jobs then start again from the beginning about 2 minutes later, also in `batch`; those submitted with
+`--no-requeue` end as NODE_FAIL. Without the restart it can take about half an hour. Waiting jobs stay in the queue.
+
 ### not used now
  - cgroup.conf / allowed_devices.conf (device limits, core and memory confinement) and slurmdbd accounting
    (`AccountingStorageEnforce=associations` would refuse every user without an sacctmgr account, including the LIMS).
@@ -159,11 +164,11 @@ sinfo -N -o "%N %T %G"
 Connected as a *cluster lane*, CryoSPARC submits each job with `sbatch` and Slurm gives the job its cards. Do this as the user that owns the CryoSPARC
 installation, on this host. Written from the CryoSPARC [cluster](https://guide.cryosparc.com/setup-configuration-and-management/how-to-download-install-and-configure/downloading-and-installing-cryosparc)
 and [script](https://guide.cryosparc.com/setup-configuration-and-management/how-to-download-install-and-configure/cryosparc-cluster-integration-script-examples)
-documentation, for v4.1 or later (v5 has other commands for removing a worker). **Not tested here**: the `#SBATCH` lines were accepted by
-`sbatch --test-only`, but no CryoSPARC job has been run through Slurm.
+documentation, for v4.1 or later (v5 has other commands for removing a worker). **Not tested here with CryoSPARC**: both files were tested with a
+stand-in for CryoSPARC in a container with the same Slurm version, see [tests](#tests).
 
- 1. Restart CryoSPARC from a new login, once, when none of its jobs are running: a CryoSPARC that was started earlier may still have
-    `SBATCH_GRES=gpu:0` in its environment, which silently removes the GPU from its jobs.
+ 1. A CryoSPARC started before 2026-12 may still have `SBATCH_GRES=gpu:0` in its environment, which silently removes the GPU from its jobs (they
+    then use cards 0 to N-1, whoever has them). The `env -u SBATCH_GRES` below removes it, so no restart is needed for it.
  2. Make a new directory with two files (`cryosparcm cluster example slurm` writes templates to compare with). cluster_info.json, with
     the real path of the worker; if the worker uses an SSD cache, add `cache_path` (and `cache_quota_mb`, `cache_reserve_mb`):
 ```
@@ -171,7 +176,7 @@ documentation, for v4.1 or later (v5 has other commands for removing a worker). 
     "name": "slurm-gpu",
     "worker_bin_path": "/path/to/cryosparc_worker/bin/cryosparcw",
     "send_cmd_tpl": "{{ command }}",
-    "qsub_cmd_tpl": "/usr/bin/sbatch {{ script_path_abs }}",
+    "qsub_cmd_tpl": "/usr/bin/env -u SBATCH_GRES /usr/bin/sbatch {{ script_path_abs }}",
     "qstat_cmd_tpl": "/usr/bin/squeue -j {{ cluster_job_id }}",
     "qdel_cmd_tpl": "/usr/bin/scancel {{ cluster_job_id }}",
     "qinfo_cmd_tpl": "/usr/bin/sinfo -p gpu,gpulow"
@@ -181,11 +186,17 @@ and cluster_script.sh:
 ```
 #!/usr/bin/env bash
 #SBATCH --job-name=cryosparc_{{ project_uid }}_{{ job_uid }}
+{%- if num_gpu|int > 0 %}
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:{{ num_gpu }}
+{%- else %}
+#SBATCH --partition=batch
+#SBATCH --nodelist=node0
+{%- endif %}
 #SBATCH --ntasks=1
+#SBATCH --no-requeue
 #SBATCH --cpus-per-task={{ num_cpu }}
-#SBATCH --time={{ time_limit | default("1-00:00:00") }}
+#SBATCH --time={{ time_limit | default("1-00:00:00", true) }}
 #SBATCH --output={{ job_dir_abs }}/slurm-%j.out
 #SBATCH --error={{ job_dir_abs }}/slurm-%j.err
 
@@ -193,7 +204,7 @@ and cluster_script.sh:
 ```
  3. In that directory, run `cryosparcm cluster connect`. The lane `slurm-gpu` appears in the queue dialog. Connecting again with the same
     name updates the lane.
- 4. For a low-priority lane, copy the directory, set the name to `slurm-gpulow` and the partition to `gpulow`, and connect that one too.
+ 4. For a low-priority lane, copy the directory, set the name to `slurm-gpulow` and `--partition=gpu` to `--partition=gpulow`, and connect that one too.
  5. Test with a small job: while it runs, `squeue -o "%i %P %j %b %T %R"` should show it with `gpu:1` (or the number of cards it asked for).
  6. When the lane works and nothing runs on the old one, remove the old worker, or its jobs will still run outside Slurm. Keep
     the output of the first command, it is needed to connect the worker again:
@@ -207,6 +218,11 @@ cryosparcm cli "remove_scheduler_target_node('<hostname>')"
    that reaches its limit is stopped by Slurm, and CryoSPARC's documentation does not say whether it can continue, so set the limit well above
    the expected time.
  - Jobs with more than 3 GPUs are refused. Memory is not tracked, so the script has no `--mem`.
+ - Jobs without a GPU go to `batch`, so they do not wait for GPU jobs. They share its cores with the LIMS jobs, like any other `batch` job.
+   `--nodelist=node0` keeps them on this host, where CryoSPARC is installed.
+ - `--no-requeue`: without it, Slurm runs the job again from the start after a reboot.
+ - Cancelling, or reaching the limit, ends the processes of the job. A program that moves itself to another process group is not ended, and Slurm
+   gives its card to the next job: if a card stays in use after a cancelled job (`nvidia-smi`), end that process by hand.
 
 ## tests
  - Trivial jobs, after `gpunode` was split off: `batch` srun with 8 and 128 tasks and sbatch with 8; in `gpu` 1 and 2 gpus, 3 gpus
@@ -218,7 +234,12 @@ cryosparcm cli "remove_scheduler_target_node('<hostname>')"
  - Real GPU work (neural network training in `gpulow`, one GPU per job): each job got the expected card; a job submitted to `gpu` while all
    three cards were busy started as soon as one was released, before the `gpulow` job waiting for the same card; a job that ended by
    itself and submitted the next one continued in that one.
- - Not tested: what happens to running jobs when the machine reboots, and a CryoSPARC job through Slurm.
+ - CryoSPARC lane, with a stand-in for CryoSPARC in the container, the two files above as they are (and the `gpulow` copy): 1, 2, 3 and no GPUs
+   (4 refused), an empty and a given time limit, `SBATCH_GRES=gpu:0` in the environment, cancel, the time limit, a reboot. A job without a GPU
+   started in `batch` while a GPU job waited, ran beside a 64-core `batch` job, and waited for node0 when node1 had free cores.
+ - Reboot, in the container (daemons and jobs killed, then started again with a new boot time): the jobs stayed `RUNNING` until slurmd was restarted
+   or registered again, then as described in [after a reboot](#after-a-reboot). Restarting only the daemons left running jobs running.
+ - Not tested: a reboot of the machine itself, and a real CryoSPARC job.
 
 ## history
  - 2021: one-node setup (node `localhost`, slurmdbd, cgroups). Its settings were gone by October 2022, before the cluster became two nodes
