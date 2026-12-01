@@ -9,8 +9,8 @@ The 2021 text described a one-node setup (node `localhost`, slurmdbd, cgroups). 
 gone by October 2022, before the cluster became two nodes (node0 = this host, node1 = a compute host).
 Do **not** copy the old conf files over /etc/slurm; only the lines below are needed.
 
-Slurm does not see GPU jobs started outside it, so a
-GPU job can land on a busy card and run out of GPU memory; check `nvidia-smi` first.
+Slurm does not see GPU work started outside it: it still gives out that card, and the job can land on a busy card and run
+out of GPU memory. Please run GPU work through Slurm, including programs that start GPU processes themselves; check `nvidia-smi` first.
 
 ## verify
  - regular job, one cpu core
@@ -36,9 +36,13 @@ sinfo -N -o "%N %T %G"
 Tested on 2026-11-30 with trivial jobs, after the split: `batch` srun with 8 and 128 tasks and sbatch with 8; in `gpu` 1 and 2 gpus, 3 gpus
 (typed, with `--gres` and with `--gpus`); `gpulow` with 10 cores and 24G; a gpu request without `-p` and a 4-gpu request refused; an srun step
 inside a gpu batch job; and with three gpu jobs running and a fourth waiting, an 8-task `batch` job started at once.
-Each gpu job got the expected CUDA_VISIBLE_DEVICES. No GPU computation and no production application job was run. The layout was
-also migrated and tested in a container with the same Slurm version (LIMS jobs up to 128 tasks, gpu jobs while LIMS jobs
-wait, missing `/dev/nvidia*`).
+Each gpu job got the expected CUDA_VISIBLE_DEVICES. The layout was also migrated and tested in a container with the same Slurm
+version (LIMS jobs up to 128 tasks, gpu jobs while LIMS jobs wait, missing `/dev/nvidia*`).
+
+Also on 2026-11-30, with real GPU work (neural network training in `gpulow`, one GPU per job): each job got the expected card;
+a job submitted to `gpu` while all three cards were busy started as soon as one was released, before the `gpulow` job waiting for
+the same card; a job that ended by itself and submitted the next one continued in that one. Not tested: what happens to running
+jobs when the machine reboots.
 
 ## submit with slurm
  - gpu job, 1 gpu, 10 cores
@@ -61,6 +65,16 @@ echo Finish = `date`
 ```
 sbatch -p gpu --gres=gpu:1 gpu-test.slurm
 ```
+
+## sharing the gpus
+ - `gpu` jobs start before `gpulow` jobs, otherwise in order of submission. A running job is never stopped to make room, so a
+   waiting job starts when a running one ends.
+ - set a time limit (`-t`, `#SBATCH --time`). There is no default and no maximum: a job without one can hold a card for days.
+ - for long work, use short jobs that stop by themselves and continue from saved files. The job checks its time, ends cleanly
+   before its limit and submits the next one with `sbatch`; a job that just ran goes behind everyone waiting, so others get a turn.
+   Use `gpulow` for this. `--dependency=singleton` (one job at a time with the same name) and `--signal=B:USR1@300` (a warning
+   5 minutes before the limit) help.
+ - a chain like this keeps submitting itself: stop it (or its script) when done, and before changes to the Slurm configuration.
 
 ## interactive job
  - interactive session (i.e. a regular linux command line), 1 gpu, 4 cpu cores for 0 hours and 10 minutes:
