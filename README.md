@@ -168,8 +168,8 @@ or more after the boot, makes it notice. Jobs then start again from the beginnin
 Connected as a *cluster lane*, CryoSPARC submits each job with `sbatch` and Slurm gives the job its cards. Do this as the user that owns the CryoSPARC
 installation, on this host. Written from the CryoSPARC [cluster](https://guide.cryosparc.com/setup-configuration-and-management/how-to-download-install-and-configure/downloading-and-installing-cryosparc)
 and [script](https://guide.cryosparc.com/setup-configuration-and-management/how-to-download-install-and-configure/cryosparc-cluster-integration-script-examples)
-documentation and checked against the code of the installed version (v5 has other commands for removing a worker). The lane `slurm-gpu` was connected on this host
-on 2026-12-01; a GPU job through it has not been run yet, see [tests](#tests).
+documentation and checked against the code of the installed version (v5 has other commands for removing a worker). On this host the lane `slurm-gpu` is
+connected and the old worker lane is removed, so every CryoSPARC job goes through Slurm.
 
  1. A CryoSPARC started before 2026-12 may still have `SBATCH_GRES=gpu:0` in its environment, which silently removes the GPU from its jobs (they
     then use cards 0 to N-1, whoever has them). The `env -u SBATCH_GRES` below removes it, so no restart is needed for it.
@@ -212,11 +212,14 @@ and cluster_script.sh:
     the second. It can warn about unexpected output only because it looks before the first has ended: test_cluster_qsub.txt should end with
     `Validation success!`. `cryosparcm cluster remove slurm-gpu` removes the lane again.
  5. Test with a small job: while it runs, `squeue -o "%i %P %j %b %T %R"` should show it with `gpu:1` (or the number of cards it asked for).
- 6. When the lane works and nothing runs on the old one, remove the old worker, or its jobs will still run outside Slurm. Keep
-    the output of the first command, it is needed to connect the worker again:
+ 6. When the lane works and nothing is queued or runs on the old one, remove the old worker's lane, or its jobs will still run outside Slurm.
+    Keep the output of the first two commands, they are needed to connect the worker again. Removing the lane also removes its worker and takes
+    the lane off each user's list of allowed lanes; removing only the worker (`remove_scheduler_target_node`) would leave the lane in the queue
+    dialog with nothing to run its jobs:
 ```
+cryosparcm cli "get_scheduler_lanes()"
 cryosparcm cli "get_scheduler_targets()"
-cryosparcm cli "remove_scheduler_target_node('<hostname>')"
+cryosparcm cli "remove_scheduler_lane('<lane>')"
 ```
 
  - CryoSPARC uses devices 0 to N-1 of the cards Slurm gives it. The script must not set CUDA_VISIBLE_DEVICES or look for free cards itself.
@@ -238,16 +241,18 @@ cryosparcm cli "remove_scheduler_target_node('<hostname>')"
    three cards were busy started as soon as one was released, before the `gpulow` job waiting for the same card; a job that ended by
    itself and submitted the next one continued in that one.
  - CryoSPARC lane on this host: connected, the existing lane unchanged, `cluster validate`: a job without a GPU ran in `batch` on node0, and a
-   waiting one was cancelled from CryoSPARC.
+   waiting one was cancelled from CryoSPARC. A real job with 1 GPU ran on the card Slurm gave it, and no CryoSPARC process used a card outside Slurm.
+   Removing the old lane left the running job and a queued one on `slurm-gpu` as they were.
  - CryoSPARC lane, with a stand-in for CryoSPARC in the container, the same script except its output lines: 1, 2, 3 and no GPUs
    (4 refused), an empty and a given time limit, `SBATCH_GRES=gpu:0` in the environment, cancel, the time limit, a reboot. A job without a GPU
    started in `batch` while a GPU job waited, ran beside a 64-core `batch` job, and waited for node0 when node1 had free cores.
  - Reboot, in the container (daemons and jobs killed, then started again with a new boot time): the jobs stayed `RUNNING` until slurmd was restarted
    or registered again, then as described in [after a reboot](#after-a-reboot). Restarting only the daemons left running jobs running.
- - Not tested: a reboot of the machine itself, and a CryoSPARC job with a GPU.
+ - Not tested: a reboot of the machine itself, and a CryoSPARC job with more than 1 GPU.
 
 ## history
  - 2021: one-node setup (node `localhost`, slurmdbd, cgroups). Its settings were gone by October 2022, before the cluster became two nodes
    (node0 = this host, node1 = a compute host). The old conf files in this repository are from that time.
  - 2026-11-30: GPU jobs set up again and tested: GRES, the two partitions, `gpunode` on its own slurmd, `SBATCH_GRES` removed from
    `/etc/profile.d/slurm.sh`.
+ - 2026-12-01: CryoSPARC connected as the lane `slurm-gpu`. 2026-12-02: its first GPU job ran; the old worker lane removed.
